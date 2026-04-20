@@ -38,7 +38,13 @@ class ProviderRegistry:
         self._providers[name] = provider
         logger.debug(f"Registered provider: {name}")
 
-    def get(self, name: str | None = None) -> BaseProvider:
+    def get(
+        self,
+        name: str | None = None,
+        refresh: bool = False,
+        api_key: str | None = None,
+        key_name: str | None = None,
+    ) -> BaseProvider:
         """Get a provider by name.
 
         Args:
@@ -55,8 +61,8 @@ class ProviderRegistry:
             name = config.provider
 
         # Lazy initialization of built-in providers
-        if name not in self._providers:
-            self._init_provider(name)
+        if refresh or name not in self._providers:
+            self._init_provider(name, api_key=api_key, key_name=key_name)
 
         provider = self._providers.get(name)
         if provider is None:
@@ -64,7 +70,12 @@ class ProviderRegistry:
 
         return provider
 
-    def _init_provider(self, name: str) -> None:
+    def _init_provider(
+        self,
+        name: str,
+        api_key: str | None = None,
+        key_name: str | None = None,
+    ) -> None:
         """Initialize a built-in provider with API key rotation."""
         config = get_config()
         provider_config = config.providers.get(name, {})
@@ -72,11 +83,11 @@ class ProviderRegistry:
         # Try to get API key from rotation system first
         from fmuscoder.core.key_rotation import get_key
 
-        api_key = get_key(name)
+        selected_api_key = api_key or get_key(name)
 
         # Fallback to config if rotation system has no keys
-        if not api_key and hasattr(provider_config, "api_key"):
-            api_key = provider_config.api_key
+        if not selected_api_key and hasattr(provider_config, "api_key"):
+            selected_api_key = provider_config.api_key
 
         base_url = provider_config.base_url if hasattr(provider_config, "base_url") else None
 
@@ -112,7 +123,9 @@ class ProviderRegistry:
                 elif name == "mistral":
                     base_url = base_url or "https://api.mistral.ai/v1"
 
-                self.register(name, provider_class(api_key=api_key, base_url=base_url))
+                provider = provider_class(api_key=selected_api_key, base_url=base_url)
+                setattr(provider, "_fmus_key_name", key_name)
+                self.register(name, provider)
             except ImportError as e:
                 logger.error(f"Failed to import provider {name}: {e}")
                 raise ValueError(f"Provider '{name}' not available. Install required dependencies.")
@@ -132,6 +145,16 @@ def get_provider_registry() -> ProviderRegistry:
     return ProviderRegistry()
 
 
-def get_provider(name: str | None = None) -> "BaseProvider":
+def get_provider(
+    name: str | None = None,
+    refresh: bool = False,
+    api_key: str | None = None,
+    key_name: str | None = None,
+) -> "BaseProvider":
     """Get a provider by name (convenience function)."""
-    return get_provider_registry().get(name)
+    return get_provider_registry().get(
+        name,
+        refresh=refresh,
+        api_key=api_key,
+        key_name=key_name,
+    )

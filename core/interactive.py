@@ -364,6 +364,10 @@ class InteractiveChat:
 
         return " • ".join(parts)
 
+    def _get_bottom_toolbar(self) -> str:
+        """Get bottom toolbar text."""
+        return self._get_rprompt()
+
     def _print_header(self) -> None:
         """Print the chat header."""
         from fmuscoder.config.loader import get_config
@@ -411,7 +415,7 @@ class InteractiveChat:
                 # Get user input
                 user_input = await self.session.prompt_async(
                     self._get_prompt(),
-                    rprompt="Tab: Complete • /help: Commands",
+                    bottom_toolbar=self._get_bottom_toolbar,
                 )
 
                 # Handle special results

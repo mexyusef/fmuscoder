@@ -334,6 +334,23 @@ def get_key(provider: str) -> str | None:
     return None
 
 
+def get_key_candidates(provider: str) -> list[ApiKeyInfo]:
+    """Get valid key candidates in LRU order for a provider."""
+    rotator = get_key_rotator(provider)
+    valid_keys = [k for k in rotator._keys if k.is_valid and k.error_count < MAX_ERRORS]
+    valid_keys.sort(key=lambda k: k.last_used)
+    return valid_keys
+
+
+def mark_key_used(provider: str, key_name: str) -> None:
+    """Mark a specific key as used."""
+    rotator = get_key_rotator(provider)
+    for key_info in rotator._keys:
+        if key_info.name == key_name:
+            rotator.mark_used(key_info)
+            return
+
+
 def mark_key_error(provider: str, error_msg: str = "") -> None:
     """Mark the most recently used key as having an error.
 
@@ -346,6 +363,15 @@ def mark_key_error(provider: str, error_msg: str = "") -> None:
     if rotator._keys:
         most_recent = max(rotator._keys, key=lambda k: k.last_used)
         rotator.mark_error(most_recent, error_msg)
+
+
+def mark_key_error_for(provider: str, key_name: str, error_msg: str = "") -> None:
+    """Mark a specific key as having an error."""
+    rotator = get_key_rotator(provider)
+    for key_info in rotator._keys:
+        if key_info.name == key_name:
+            rotator.mark_error(key_info, error_msg)
+            return
 
 
 def get_all_provider_status() -> dict[str, dict]:

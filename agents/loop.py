@@ -128,22 +128,7 @@ class AgentLoop:
             # Get tool schemas
             tools = self._get_tools()
 
-            # Call LLM with error handling for key rotation
-            try:
-                response = await self.provider.complete(
-                    messages=self.messages,
-                    model=self.ctx.agent.config.model or self.provider.get_default_model(),
-                    tools=tools if tools else None,
-                    temperature=self.config.temperature,
-                    max_tokens=self.config.max_tokens,
-                )
-            except Exception as e:
-                # Mark key as having error
-                from fmuscoder.core.key_rotation import mark_key_error
-
-                error_msg = str(e)
-                mark_key_error(self.ctx.agent.config.provider or self.config.provider, error_msg)
-                raise
+            response = await self._complete_with_rotation(tools)
 
             # Add assistant message
             assistant_message = Message(
@@ -230,23 +215,7 @@ class AgentLoop:
             tool_calls_buffer: dict[str, dict] = {}
             current_tool_call: dict | None = None
 
-            try:
-                stream_iter = self.provider.stream(
-                    messages=self.messages,
-                    model=self.ctx.agent.config.model or self.provider.get_default_model(),
-                    tools=tools if tools else None,
-                    temperature=self.config.temperature,
-                    max_tokens=self.config.max_tokens,
-                )
-            except Exception as e:
-                # Mark key as having error
-                from fmuscoder.core.key_rotation import mark_key_error
-
-                error_msg = str(e)
-                mark_key_error(self.ctx.agent.config.provider or self.config.provider, error_msg)
-                raise
-
-            async for chunk in stream_iter:
+            async for chunk in self._stream_with_rotation(tools):
                 if chunk.content:
                     accumulated_content += chunk.content
                     yield chunk.content
@@ -323,6 +292,145 @@ class AgentLoop:
         # Max iterations reached
         await self._finalize_response()
         yield "\n[Max iterations reached]"
+
+    async def _complete_with_rotation(self, tools: list[dict]) -> AgentResponse | object:
+        provider_name = self.ctx.agent.config.provider or self.config.provider
+        model = self.ctx.agent.config.model
+
+        from fmuscoder.core.key_rotation import get_key_candidates, mark_key_error_for, mark_key_used
+
+        candidates = get_key_candidates(provider_name)
+        if not candidates:
+            self.provider = get_provider(provider_name, refresh=True)
+            return await self.provider.complete(
+                messages=self.messages,
+                model=model or self.provider.get_default_model(),
+                tools=tools if tools else None,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens,
+            )
+
+        attempted: list[str] = []
+        last_error: Exception | None = None
+        for candidate in candidates:
+            attempted.append(candidate.name)
+            mark_key_used(provider_name, candidate.name)
+            self.provider = get_provider(
+                provider_name,
+                refresh=True,
+                api_key=candidate.key,
+                key_name=candidate.name,
+            )
+            try:
+                return await self.provider.complete(
+                    messages=self.messages,
+                    model=model or self.provider.get_default_model(),
+                    tools=tools if tools else None,
+                    temperature=self.config.temperature,
+                    max_tokens=self.config.max_tokens,
+                )
+            except Exception as exc:
+                last_error = exc
+                if self._should_mark_key_error(exc):
+                    mark_key_error_for(provider_name, candidate.name, str(exc))
+                if not self._should_try_next_key(exc):
+                    raise
+
+        if last_error is None:
+            raise RuntimeError(f"No valid {provider_name} keys available")
+        raise RuntimeError(
+            f'All {provider_name} keys failed. Tried keys: {", ".join(attempted)}. '
+            f'Last error on key "{attempted[-1]}": {last_error}'
+        )
+
+    async def _stream_with_rotation(self, tools: list[dict]) -> AsyncIterator[LLMStreamChunk]:
+        provider_name = self.ctx.agent.config.provider or self.config.provider
+        model = self.ctx.agent.config.model
+
+        from fmuscoder.core.key_rotation import get_key_candidates, mark_key_error_for, mark_key_used
+
+        candidates = get_key_candidates(provider_name)
+        if not candidates:
+            self.provider = get_provider(provider_name, refresh=True)
+            async for chunk in self.provider.stream(
+                messages=self.messages,
+                model=model or self.provider.get_default_model(),
+                tools=tools if tools else None,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens,
+            ):
+                yield chunk
+            return
+
+        attempted: list[str] = []
+        last_error: Exception | None = None
+        for candidate in candidates:
+            attempted.append(candidate.name)
+            mark_key_used(provider_name, candidate.name)
+            self.provider = get_provider(
+                provider_name,
+                refresh=True,
+                api_key=candidate.key,
+                key_name=candidate.name,
+            )
+            yielded_output = False
+            try:
+                async for chunk in self.provider.stream(
+                    messages=self.messages,
+                    model=model or self.provider.get_default_model(),
+                    tools=tools if tools else None,
+                    temperature=self.config.temperature,
+                    max_tokens=self.config.max_tokens,
+                ):
+                    if chunk.content or chunk.tool_calls:
+                        yielded_output = True
+                    yield chunk
+                return
+            except Exception as exc:
+                last_error = exc
+                if self._should_mark_key_error(exc):
+                    mark_key_error_for(provider_name, candidate.name, str(exc))
+                if yielded_output or not self._should_try_next_key(exc):
+                    raise
+
+        if last_error is None:
+            raise RuntimeError(f"No valid {provider_name} keys available")
+        raise RuntimeError(
+            f'All {provider_name} keys failed. Tried keys: {", ".join(attempted)}. '
+            f'Last error on key "{attempted[-1]}": {last_error}'
+        )
+
+    def _should_try_next_key(self, error: Exception) -> bool:
+        message = str(error).lower()
+        return (
+            "organization_restricted" in message
+            or "invalid_api_key" in message
+            or "incorrect api key" in message
+            or "authentication" in message
+            or "unauthorized" in message
+            or "permission denied" in message
+            or "rate_limit_exceeded" in message
+            or "insufficient_quota" in message
+            or "billing" in message
+            or "forbidden" in message
+            or "429" in message
+            or "401" in message
+            or "403" in message
+        )
+
+    def _should_mark_key_error(self, error: Exception) -> bool:
+        message = str(error).lower()
+        return (
+            "organization_restricted" in message
+            or "invalid_api_key" in message
+            or "incorrect api key" in message
+            or "authentication" in message
+            or "unauthorized" in message
+            or "permission denied" in message
+            or "forbidden" in message
+            or "401" in message
+            or "403" in message
+        )
 
     async def _execute_tool(self, tool_call) -> "ToolResult":
         """Execute a single tool call.

@@ -345,9 +345,9 @@ async def _async_run(
     console.print()
 
     # Stream response
-    with console.status("[bold green]Thinking...[/bold green]"):
-        async for chunk in loop.stream(prompt):
-            console.print(chunk, end="")
+    console.print("[bold green]Thinking...[/bold green]")
+    async for chunk in loop.stream(prompt):
+        console.out(chunk, end="")
 
     console.print()  # New line
 
@@ -750,6 +750,37 @@ def gateway(
 
 def main() -> None:
     """Main entry point."""
+    known_commands = {
+        "init",
+        "chat",
+        "run",
+        "config-show",
+        "tools-list",
+        "skills-list",
+        "skills-show",
+        "keys",
+        "reload-keys",
+        "key-add",
+        "key-remove",
+        "key-import",
+        "session",
+        "model",
+        "provider",
+        "transcribe",
+        "speak",
+        "vision",
+        "image",
+        "gateway",
+    }
+
+    if len(sys.argv) > 1:
+        first = sys.argv[1]
+        if not first.startswith("-") and first not in known_commands:
+            prompt = " ".join(sys.argv[1:])
+            _asyncio_run = asyncio.run
+            _asyncio_run(_async_run(prompt, "code", None, None, Path.cwd()))
+            return
+
     app()
 
 
